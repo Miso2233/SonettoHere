@@ -33,7 +33,13 @@ from api.memory import LongTermMemory
 from api.utils.messages import flatten_content
 
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph._internal._runnable import RunnableCallable
@@ -91,6 +97,31 @@ def route_after_check(state: AgentState) -> str:
 # ── 图节点类 ──────────────────────────────────────────
 
 
+def _group_tool_results(messages: list[BaseMessage]) -> None:
+    """仅整理模型输入副本，兼容已保存的交错图片，不改写会话历史。"""
+    for i, message in enumerate(messages):
+        if not isinstance(message, AIMessage) or len(message.tool_calls) < 2:
+            continue
+
+        # 同一批工具结果须紧随 AI 消息，read_image 等工具附带的图片统一随后发送。
+        pending = {call["id"] for call in message.tool_calls}
+        results: list[ToolMessage] = []
+        images: list[HumanMessage] = []
+        for j in range(i + 1, len(messages)):
+            reply = messages[j]
+            if isinstance(reply, ToolMessage) and reply.tool_call_id in pending:
+                pending.remove(reply.tool_call_id)
+                results.append(reply)
+                if not pending:
+                    break
+            elif isinstance(reply, HumanMessage) and isinstance(reply.content, list):
+                images.append(reply)
+            else:
+                break
+        if not pending and images:
+            messages[i + 1 : j + 1] = [*results, *images]
+
+
 class CallAgentNode:
     """调用 LLM，返回新的 AIMessage。"""
 
@@ -101,7 +132,8 @@ class CallAgentNode:
     async def __call__(
         self, state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
-        messages = [self._system_message] + state["messages"]
+        messages: list[BaseMessage] = [self._system_message, *state["messages"]]
+        _group_tool_results(messages)
         response = await self._model_with_tools.ainvoke(messages, config)
         return {"messages": [response]}
 
